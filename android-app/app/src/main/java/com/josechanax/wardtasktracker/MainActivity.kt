@@ -1,10 +1,10 @@
 package com.josechanax.wardtasktracker
 
 // MainActivity.kt
-// The screens of Ward Task Tracker, built with Jetpack Compose.
-// Screens: 1) Role Picker  2) Items List  3) Add Item form  4) Item Detail with history.
-// The app uses the data and rules from WardModel.kt (the same logic as my Kotlin console program).
-// All names and tasks are FICTIONAL sample data.
+// The screens of Ward Task Tracker, built with Jetpack Compose (Module 3: Cloud Database version).
+// Screens: 1) Sign in / Create account  2) Items List  3) Add Item form  4) Item Detail with history.
+// The data is stored in Cloud Firestore and each leader signs in with Firebase Authentication.
+// All names and tasks used for testing are FICTIONAL sample data.
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -26,6 +26,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -37,6 +38,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -45,36 +47,129 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
+import com.google.firebase.firestore.ListenerRegistration
+import java.time.LocalDate
 
 // ---------------------------------------------------------------------------
 // App state
 // ---------------------------------------------------------------------------
 
-/** The screens of the app. Detail carries the id of the item being viewed. */
+/** The screens of the app. Detail carries the Firestore id of the item being viewed. */
 sealed class Screen {
-    object Picker : Screen()
+    object Auth : Screen()
     object ItemsList : Screen()
     object AddItem : Screen()
-    data class Detail(val itemId: Int) : Screen()
+    data class Detail(val itemId: String) : Screen()
 }
 
-/** Holds the app's data and the current screen, so they survive screen rotation. */
+/** Holds the signed-in person, the live list of items and the current screen. */
 class AppViewModel : ViewModel() {
     val directory: Directory = buildDirectory()
-    val tracker: Tracker = Tracker(directory).also { loadSampleItems(it, directory) }
+    private val repo = FirebaseRepo(directory)
+    private var registration: ListenerRegistration? = null
 
     // 'var' with mutableStateOf: when these change, the screens redraw automatically.
     var currentUser by mutableStateOf<Person?>(null)
-    var screen by mutableStateOf<Screen>(Screen.Picker)
+    var screen by mutableStateOf<Screen>(Screen.Auth)
+    var items by mutableStateOf<List<ActionItem>>(emptyList())
+    var message by mutableStateOf("")
+    var busy by mutableStateOf(false)
 
-    // The tracker is a plain class, so we bump this counter after every change to refresh the lists.
-    var version by mutableIntStateOf(0)
+    init {
+        // If the person signed in earlier, Firebase remembers the account: go straight to the list.
+        if (repo.currentUid() != null) {
+            busy = true
+            repo.loadProfile { person, error -> finishSignIn(person, error) }
+        }
+    }
 
-    /** Tells the screens that the data changed. */
-    fun refresh() {
-        version++
+    /** The id of the signed-in account (used to know who created an item). */
+    fun uid(): String = repo.currentUid() ?: ""
+
+    /** Signs in with an existing account. */
+    fun signIn(email: String, password: String) {
+        busy = true
+        message = ""
+        repo.signIn(email.trim(), password) { person, error -> finishSignIn(person, error) }
+    }
+
+    /** Creates a new account with a name and a calling, then signs in. */
+    fun signUp(email: String, password: String, name: String, callingId: String) {
+        busy = true
+        message = ""
+        repo.signUp(email.trim(), password, name.trim(), callingId) { person, error ->
+            finishSignIn(person, error)
+        }
+    }
+
+    /** Runs after sign in: shows the error, or starts listening to the cloud items. */
+    private fun finishSignIn(person: Person?, error: String?) {
+        busy = false
+        if (person == null) {
+            message = error ?: ""
+            return
+        }
+        currentUser = person
+        screen = Screen.ItemsList
+        // Live query: the list updates by itself whenever the data changes in the cloud.
+        registration?.remove()
+        registration = repo.listenToItems(
+            person.callingId,
+            onChange = { list -> items = list.sortedBy { it.dueDate } },
+            onError = { message = it }
+        )
+    }
+
+    /** Signs out, stops listening to the cloud and clears the data on the screen. */
+    fun signOut() {
+        registration?.remove()
+        registration = null
+        repo.signOut()
+        currentUser = null
+        items = emptyList()
+        message = ""
+        screen = Screen.Auth
+    }
+
+    /** Validates the assignment and inserts a new item in Firestore. */
+    fun addItem(
+        title: String, ownerCallingId: String, source: MeetingType,
+        days: Long, confidential: Boolean, onDone: (String?) -> Unit
+    ) {
+        val user = currentUser ?: return
+        if (!canAssign(directory, user, ownerCallingId)) {
+            onDone("You cannot assign items to that role.")
+            return
+        }
+        repo.addItem(
+            user, uid(), title, ownerCallingId, source,
+            LocalDate.now().plusDays(days), confidential, onDone
+        )
+    }
+
+    /** Adds a note to an item's history in Firestore. */
+    fun addNote(itemId: String, note: String) {
+        val user = currentUser ?: return
+        repo.addNote(itemId, user.name, note) { error -> message = error ?: "" }
+    }
+
+    /** Marks an item as done in Firestore. */
+    fun complete(itemId: String, note: String) {
+        val user = currentUser ?: return
+        repo.complete(itemId, user.name, note) { error -> message = error ?: "" }
+    }
+
+    /** Deletes an item from Firestore. */
+    fun delete(itemId: String, onDone: (String?) -> Unit) {
+        repo.deleteItem(itemId, onDone)
+    }
+
+    /** Stops the cloud listener when the app is closed for good. */
+    override fun onCleared() {
+        registration?.remove()
     }
 }
 
@@ -100,13 +195,13 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun WardApp(vm: AppViewModel) {
     val screen = vm.screen
-    // Back button: Detail and Add go back to the list; the list goes back to the role picker.
-    BackHandler(enabled = screen !is Screen.Picker) {
-        vm.screen = if (screen is Screen.ItemsList) Screen.Picker else Screen.ItemsList
+    // Back button: Add and Detail go back to the list. On the list or the sign-in screen it closes the app.
+    BackHandler(enabled = screen is Screen.AddItem || screen is Screen.Detail) {
+        vm.screen = Screen.ItemsList
     }
     Column(modifier = Modifier.fillMaxSize().systemBarsPadding()) {
         when (screen) {
-            is Screen.Picker -> PickerScreen(vm)
+            is Screen.Auth -> AuthScreen(vm)
             is Screen.ItemsList -> ItemsListScreen(vm)
             is Screen.AddItem -> AddItemScreen(vm)
             is Screen.Detail -> DetailScreen(vm, screen.itemId)
@@ -115,32 +210,74 @@ fun WardApp(vm: AppViewModel) {
 }
 
 // ---------------------------------------------------------------------------
-// Screen 1: Role Picker
+// Screen 1: Sign in / Create account
 // ---------------------------------------------------------------------------
 
-/** Lets the user choose which (fictional) person is using the app. */
+/** Lets a leader sign in, or create an account with a name and a calling. */
 @Composable
-fun PickerScreen(vm: AppViewModel) {
-    LazyColumn(
-        modifier = Modifier.fillMaxSize().padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+fun AuthScreen(vm: AppViewModel) {
+    var creating by remember { mutableStateOf(false) }
+    var email by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var name by remember { mutableStateOf("") }
+    var callingIndex by remember { mutableIntStateOf(0) }
+    var localError by remember { mutableStateOf("") }
+    val callings = vm.directory.callings
+
+    Column(
+        modifier = Modifier.fillMaxSize().padding(16.dp).verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        item {
-            Text("Ward Task Tracker", style = MaterialTheme.typography.headlineMedium)
-            Text("Sample data only. Who is using the app?", style = MaterialTheme.typography.bodyMedium)
-            Spacer(modifier = Modifier.height(8.dp))
+        Text("Ward Task Tracker", style = MaterialTheme.typography.headlineMedium)
+        Text(
+            if (creating) "Create your account" else "Sign in",
+            style = MaterialTheme.typography.titleMedium
+        )
+        if (creating) {
+            OutlinedTextField(
+                value = name, onValueChange = { name = it },
+                label = { Text("Your name") }, modifier = Modifier.fillMaxWidth()
+            )
+            DropdownField("Your calling", callings.map { it.title }, callingIndex) { callingIndex = it }
         }
-        items(vm.directory.people) { person ->
-            Card(modifier = Modifier.fillMaxWidth().clickable {
-                vm.currentUser = person
-                vm.screen = Screen.ItemsList
-            }) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text(person.name, fontWeight = FontWeight.Bold)
-                    Text(vm.directory.title(person.callingId))
+        OutlinedTextField(
+            value = email, onValueChange = { email = it },
+            label = { Text("Email") }, singleLine = true, modifier = Modifier.fillMaxWidth()
+        )
+        OutlinedTextField(
+            value = password, onValueChange = { password = it },
+            label = { Text("Password (at least 6 characters)") }, singleLine = true,
+            visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth()
+        )
+        val error = if (localError.isNotEmpty()) localError else vm.message
+        if (error.isNotEmpty()) {
+            Text(error, color = MaterialTheme.colorScheme.error)
+        }
+        if (vm.busy) {
+            Text("Please wait...")
+        }
+        Button(
+            enabled = !vm.busy,
+            onClick = {
+                localError = ""
+                if (email.isBlank() || password.length < 6) {
+                    localError = "Enter an email and a password of at least 6 characters."
+                } else if (creating && name.isBlank()) {
+                    localError = "Please write your name."
+                } else if (creating) {
+                    vm.signUp(email, password, name, callings[callingIndex].id)
+                } else {
+                    vm.signIn(email, password)
                 }
             }
-        }
+        ) { Text(if (creating) "Create account" else "Sign in") }
+        TextButton(onClick = {
+            creating = !creating
+            localError = ""
+            vm.message = ""
+        }) { Text(if (creating) "I already have an account" else "Create a new account") }
+        Text("Sample and test data only. Do not enter real member information.",
+            style = MaterialTheme.typography.bodySmall)
     }
 }
 
@@ -152,27 +289,29 @@ fun PickerScreen(vm: AppViewModel) {
 @Composable
 fun ItemsListScreen(vm: AppViewModel) {
     val user = vm.currentUser ?: return
-    // Reading vm.version here makes the list redraw after every change.
-    val visibleItems = remember(vm.version, user) { vm.tracker.visibleTo(user) }
-    val reminderCount = remember(vm.version, user) { vm.tracker.reminders(user).size }
+    // vm.items changes by itself when the cloud data changes, so this list always stays current.
+    val visible = vm.items.filter { canSee(vm.directory, user, it) }
     val chain = vm.directory.chainOfCommand(user.callingId).joinToString(" > ") { it.title }
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         Text(user.name, style = MaterialTheme.typography.headlineSmall)
         Text(vm.directory.title(user.callingId), style = MaterialTheme.typography.titleMedium)
         Text("Chain of command: $chain", style = MaterialTheme.typography.bodySmall)
-        Text("Reminders (overdue or due soon): $reminderCount", fontWeight = FontWeight.Bold)
+        Text("Reminders (overdue or due soon): ${remindersCount(visible)}", fontWeight = FontWeight.Bold)
+        if (vm.message.isNotEmpty()) {
+            Text(vm.message, color = MaterialTheme.colorScheme.error)
+        }
         Spacer(modifier = Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(onClick = { vm.screen = Screen.AddItem }) { Text("Add item") }
-            OutlinedButton(onClick = { vm.screen = Screen.Picker }) { Text("Switch user") }
+            OutlinedButton(onClick = { vm.signOut() }) { Text("Sign out") }
         }
         Spacer(modifier = Modifier.height(8.dp))
-        if (visibleItems.isEmpty()) {
+        if (visible.isEmpty()) {
             Text("No items for this role.")
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(visibleItems, key = { it.id }) { item ->
+                items(visible, key = { it.id }) { item ->
                     ItemCard(item, vm.directory) { vm.screen = Screen.Detail(item.id) }
                 }
             }
@@ -226,7 +365,7 @@ fun DropdownField(label: String, options: List<String>, selectedIndex: Int, onSe
     }
 }
 
-/** A form to create a new action item for this role or a role below it. */
+/** A form to create a new action item for this role or a role below it (saved in the cloud). */
 @Composable
 fun AddItemScreen(vm: AppViewModel) {
     val user = vm.currentUser ?: return
@@ -238,6 +377,7 @@ fun AddItemScreen(vm: AppViewModel) {
     var ownerIndex by remember { mutableIntStateOf(0) }
     var meetingIndex by remember { mutableIntStateOf(0) }
     var confidential by remember { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
 
     Column(
@@ -263,24 +403,24 @@ fun AddItemScreen(vm: AppViewModel) {
             Text(error, color = MaterialTheme.colorScheme.error)
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = {
+            Button(enabled = !saving, onClick = {
                 val dueDays = days.trim().toLongOrNull()
                 if (title.isBlank()) {
                     error = "Please write what needs to be done."
                 } else if (dueDays == null) {
                     error = "Due days must be a whole number."
                 } else {
-                    val created = vm.tracker.addItem(
-                        user, title.trim(), ownerIds[ownerIndex], meetings[meetingIndex], dueDays, confidential
-                    )
-                    if (created == null) {
-                        error = "You cannot assign items to that role."
-                    } else {
-                        vm.refresh()
-                        vm.screen = Screen.ItemsList
+                    saving = true
+                    error = ""
+                    // INSERT: the item is saved in Cloud Firestore; the list updates by itself.
+                    vm.addItem(
+                        title.trim(), ownerIds[ownerIndex], meetings[meetingIndex], dueDays, confidential
+                    ) { problem ->
+                        saving = false
+                        if (problem == null) vm.screen = Screen.ItemsList else error = problem
                     }
                 }
-            }) { Text("Save") }
+            }) { Text(if (saving) "Saving..." else "Save") }
             OutlinedButton(onClick = { vm.screen = Screen.ItemsList }) { Text("Cancel") }
         }
     }
@@ -290,19 +430,22 @@ fun AddItemScreen(vm: AppViewModel) {
 // Screen 4: Item Detail with history
 // ---------------------------------------------------------------------------
 
-/** Shows one item with its full history, and lets the user add a note or mark it as done. */
+/** Shows one item with its history; the user can add a note, mark it done, or delete it. */
 @Composable
-fun DetailScreen(vm: AppViewModel, itemId: Int) {
+fun DetailScreen(vm: AppViewModel, itemId: String) {
     val user = vm.currentUser ?: return
-    val item = remember(vm.version, itemId) { vm.tracker.findVisible(user, itemId) }
+    // Look up the live item each time the cloud data changes.
+    val item = vm.items.firstOrNull { it.id == itemId && canSee(vm.directory, user, it) }
     var note by remember { mutableStateOf("") }
+    var askDelete by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
 
     Column(
         modifier = Modifier.fillMaxSize().padding(16.dp).verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         if (item == null) {
-            Text("Item not found.")
+            Text("Item not found. It may have been deleted.")
             Button(onClick = { vm.screen = Screen.ItemsList }) { Text("Back") }
             return@Column
         }
@@ -320,23 +463,46 @@ fun DetailScreen(vm: AppViewModel, itemId: Int) {
             value = note, onValueChange = { note = it },
             label = { Text("Note or result") }, modifier = Modifier.fillMaxWidth()
         )
+        if (error.isNotEmpty()) {
+            Text(error, color = MaterialTheme.colorScheme.error)
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(onClick = {
-                if (note.isNotBlank() && vm.tracker.addNote(user, item.id, note.trim())) {
+                if (note.isNotBlank()) {
+                    vm.addNote(item.id, note.trim())   // MODIFY: adds a line to the history in the cloud
                     note = ""
-                    vm.refresh()
                 }
             }) { Text("Add note") }
             if (item.status == Status.OPEN) {
                 Button(onClick = {
                     val result = if (note.isBlank()) "Completed in the app" else note.trim()
-                    if (vm.tracker.complete(user, item.id, result)) {
-                        note = ""
-                        vm.refresh()
-                    }
+                    vm.complete(item.id, result)       // MODIFY: status becomes DONE in the cloud
+                    note = ""
                 }) { Text("Mark done") }
             }
         }
+        // Only the account that created the item can delete it (the Firestore rules also check this).
+        if (item.createdByUid == vm.uid()) {
+            OutlinedButton(onClick = { askDelete = true }) { Text("Delete item") }
+        }
         OutlinedButton(onClick = { vm.screen = Screen.ItemsList }) { Text("Back to list") }
+    }
+
+    if (askDelete) {
+        AlertDialog(
+            onDismissRequest = { askDelete = false },
+            title = { Text("Delete this item?") },
+            text = { Text("It will be removed from the cloud database for everyone.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    askDelete = false
+                    // DELETE: removes the document from Cloud Firestore.
+                    vm.delete(itemId) { problem ->
+                        if (problem == null) vm.screen = Screen.ItemsList else error = problem
+                    }
+                }) { Text("Delete") }
+            },
+            dismissButton = { TextButton(onClick = { askDelete = false }) { Text("Cancel") } }
+        )
     }
 }
